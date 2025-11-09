@@ -30,3 +30,5 @@ node_modules/
 # Environment
 .env
 .env.local
+/AGENTS.md
+/CLAUDE.md
