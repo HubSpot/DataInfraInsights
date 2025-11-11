@@ -1,0 +1,81 @@
+# ABOUTME: RBAC resources for Vitess CH-benCHmark demo components.
+# ABOUTME: Provides ServiceAccounts and ClusterRoles for Prometheus scraping and vtctld access.
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: prometheus-server
+  namespace: vitess-demo
+  labels:
+    app: prometheus
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: prometheus-server
+rules:
+- apiGroups: [""]
+  resources:
+  - nodes
+  - nodes/proxy
+  - services
+  - endpoints
+  - pods
+  verbs: ["get", "list", "watch"]
+- apiGroups:
+  - extensions
+  resources:
+  - ingresses
+  verbs: ["get", "list", "watch"]
+- nonResourceURLs: ["/metrics"]
+  verbs: ["get"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: prometheus-server
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: prometheus-server
+subjects:
+- kind: ServiceAccount
+  name: prometheus-server
+  namespace: vitess-demo
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: vtctld-client
+  namespace: vitess-demo
+  labels:
+    app: vtctld
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: vtctld-client
+rules:
+- apiGroups: ["planetscale.com"]
+  resources:
+  - vitessclusters
+  - vttablets
+  verbs: ["get", "list", "watch"]
+- apiGroups: [""]
+  resources:
+  - pods
+  - services
+  verbs: ["get", "list", "watch"]
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: vtctld-client
+roleRef:
+  apiGroup: rbac.authorization.k8s.io
+  kind: ClusterRole
+  name: vtctld-client
+subjects:
+- kind: ServiceAccount
+  name: vtctld-client
+  namespace: vitess-demo

@@ -1,0 +1,264 @@
+# ABOUTME: Secret and VitessCluster manifest adapted from 101_initial_cluster.yaml.
+# ABOUTME: Provides ready-to-apply baseline with custom mysqld_exporter image.
+
+---
+apiVersion: v1
+kind: Secret
+metadata:
+  name: example-cluster-config
+  namespace: vitess-demo
+type: Opaque
+stringData:
+  users.json: |
+    {
+      "user": [{
+        "UserData": "vt_app",
+        "Password": ""
+      }]
+    }
+  init_db.sql: |
+    # This file is executed immediately after mysql_install_db,
+    # to initialize a fresh data directory.
+
+    ###############################################################################
+    # Equivalent of mysql_secure_installation
+    ###############################################################################
+    # We need to ensure that super_read_only is disabled so that we can execute
+    # these commands. Note that disabling it does NOT disable read_only.
+    # We save the current value so that we only re-enable it at the end if it was
+    # enabled before.
+    SET @original_super_read_only=IF(@@global.super_read_only=1, 'ON', 'OFF');
+    SET GLOBAL super_read_only='OFF';
+
+    # Changes during the init db should not make it to the binlog.
+    # They could potentially create errant transactions on replicas.
+    SET sql_log_bin = 0;
+    # Remove anonymous users & disable remote root access (only allow UNIX socket).
+    DROP USER IF EXISTS ''@'%', ''@'localhost', 'root'@'%';
+
+    # Remove test database.
+    DROP DATABASE IF EXISTS test;
+
+    ###############################################################################
+    # Vitess defaults
+    ###############################################################################
+
+    # Admin user with all privileges.
+    CREATE USER 'vt_dba'@'localhost';
+    GRANT ALL ON *.* TO 'vt_dba'@'localhost';
+    GRANT GRANT OPTION ON *.* TO 'vt_dba'@'localhost';
+    GRANT PROXY ON ''@'' TO 'vt_dba'@'localhost' WITH GRANT OPTION;
+
+    # Admin user for TCP connections (needed for mysqld_exporter).
+    CREATE USER 'vt_dba'@'127.0.0.1';
+    GRANT ALL ON *.* TO 'vt_dba'@'127.0.0.1';
+    GRANT GRANT OPTION ON *.* TO 'vt_dba'@'127.0.0.1';
+
+    # Metrics user for mysqld_exporter scraping over TCP.
+    CREATE USER 'vt_metrics'@'%' IDENTIFIED BY '';
+    GRANT PROCESS, REPLICATION CLIENT, SELECT ON *.* TO 'vt_metrics'@'%';
+
+    # User for app traffic, with global read-write access.
+    CREATE USER 'vt_app'@'localhost';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, FILE,
+      REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES,
+      LOCK TABLES, EXECUTE, REPLICATION CLIENT, CREATE VIEW,
+      SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER
+      ON *.* TO 'vt_app'@'localhost';
+
+    # User for app debug traffic, with global read access.
+    CREATE USER 'vt_appdebug'@'localhost';
+    GRANT SELECT, SHOW DATABASES, PROCESS ON *.* TO 'vt_appdebug'@'localhost';
+
+    # User for administrative operations that need to be executed as non-SUPER.
+    CREATE USER 'vt_allprivs'@'localhost';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, FILE,
+      REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES,
+      LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW,
+      SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER
+      ON *.* TO 'vt_allprivs'@'localhost';
+
+    # User for slave replication connections.
+    CREATE USER 'vt_repl'@'%';
+    GRANT REPLICATION SLAVE ON *.* TO 'vt_repl'@'%';
+
+    # User for Vitess VReplication (base vstreamers and vplayer).
+    CREATE USER 'vt_filtered'@'localhost';
+    GRANT SELECT, INSERT, UPDATE, DELETE, CREATE, DROP, RELOAD, PROCESS, FILE,
+      REFERENCES, INDEX, ALTER, SHOW DATABASES, CREATE TEMPORARY TABLES,
+      LOCK TABLES, EXECUTE, REPLICATION SLAVE, REPLICATION CLIENT, CREATE VIEW,
+      SHOW VIEW, CREATE ROUTINE, ALTER ROUTINE, CREATE USER, EVENT, TRIGGER
+      ON *.* TO 'vt_filtered'@'localhost';
+
+    # User for orchestrator recovery account.
+    CREATE USER 'orc_client_user'@'%' IDENTIFIED BY '';
+    GRANT SUPER, PROCESS, REPLICATION SLAVE, RELOAD ON *.* TO 'orc_client_user'@'%';
+
+    # Cleanup and re-enable read-only if needed.
+    SET GLOBAL super_read_only=@original_super_read_only;
+
+  rbac.yaml: |
+    apiVersion: rbac.authorization.k8s.io/v1
+    kind: Role
+    metadata:
+      name: example-cluster
+      namespace: vitess-demo
+    rules:
+    - apiGroups: [""]
+      resources: ["pods", "services"]
+      verbs: ["get", "list", "watch"]
+
+---
+# VitessCluster derived from vitess/examples/operator/101_initial_cluster.yaml
+apiVersion: planetscale.com/v2
+kind: VitessCluster
+metadata:
+  name: vitess-chbench
+  namespace: vitess-demo
+spec:
+  backup:
+    engine: xtrabackup
+    locations:
+      - name: s3-default
+        s3:
+          bucket: vitess-demo-backups
+          region: us-east-1
+          keyPrefix: vitess/chbench
+  images:
+    vtctld: vitess/lite:v23.0.0
+    vtadmin: vitess/vtadmin:v23.0.0
+    vtgate: vitess/lite:v23.0.0
+    vttablet: vitess/lite:v23.0.0
+    vtbackup: vitess/lite:v23.0.0
+    vtorc: vitess/lite:v23.0.0
+    mysqld:
+      mysql80Compatible: vitess/lite:v23.0.0
+    # Custom mysqld_exporter image with ps-digest derived metrics (amd64 build)
+    mysqldExporter: public.ecr.aws/x8r9z8q2/mysqld-exporter:v0.14.0-bwarminski-debug-v3
+  cells:
+  - name: zone1
+    gateway:
+      authentication:
+        static:
+          secret:
+            name: example-cluster-config
+            key: users.json
+      replicas: 1
+      resources:
+        requests:
+          cpu: 100m
+          memory: 256Mi
+        limits:
+          memory: 256Mi
+  vitessDashboard:
+    cells:
+    - zone1
+    extraFlags:
+      security-policy: read-only
+    replicas: 1
+    resources:
+      limits:
+        memory: 128Mi
+      requests:
+        cpu: 100m
+        memory: 128Mi
+  keyspaces:
+  - name: chbench
+    durabilityPolicy: none
+    turndownPolicy: Immediate
+    vitessOrchestrator:
+      resources:
+        limits:
+          memory: 128Mi
+        requests:
+          cpu: 100m
+          memory: 128Mi
+      extraFlags:
+        instance-poll-time: 1s
+    partitionings:
+    - equal:
+        parts: 1
+        shardTemplate:
+          databaseInitScriptSecret:
+            name: example-cluster-config
+            key: init_db.sql
+          tabletPools:
+          - cell: zone1
+            type: replica
+            replicas: 2
+            vttablet:
+              extraFlags:
+                db-charset: utf8mb4
+              resources:
+                limits:
+                  memory: 256Mi
+                requests:
+                  cpu: 100m
+                  memory: 256Mi
+            mysqld:
+              resources:
+                limits:
+                  memory: 1024Mi
+                requests:
+                  cpu: 100m
+                  memory: 512Mi
+              configOverrides: |
+                long_query_time = 0.1
+                slow-query-log
+            # Configure mysqld_exporter to use our ps-digest collector
+            mysqldExporter:
+              extraFlags:
+                # Enable baseline events_statements collector; disable derived digest metrics for comparison
+                "collect.perf_schema.eventsstatements": "true"
+                "collect.perf_schema.eventsstatements.digest_metrics": "false"
+                "log.level": "debug"
+                # Standard collectors for baseline metrics
+                "collect.global_status": "true"
+                "collect.global_variables": "true"
+                # Disable some heavyweight collectors by default
+                "collect.info_schema.innodb_metrics": "false"
+                "collect.info_schema.innodb_tablespaces": "false"
+                # Connect via TCP with dedicated metrics user
+                "mysqld.username": "vt_metrics"
+                "mysqld.address": "127.0.0.1:3306"
+                # Ignore tablet my.cnf so CLI flags provide credentials
+                "config.my-cnf": ""
+              resources:
+                limits:
+                  memory: 64Mi
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+            sidecarContainers:
+            - name: mysqld-exporter-digest
+              image: public.ecr.aws/x8r9z8q2/mysqld-exporter:v0.14.0-bwarminski-debug-v3
+              args:
+                - '--config.my-cnf='
+                - '--mysqld.address=127.0.0.1:3306'
+                - '--mysqld.username=vt_metrics'
+                - '--collect.perf_schema.eventsstatements'
+                - '--collect.perf_schema.eventsstatements.limit=50'
+                - '--collect.perf_schema.eventsstatements.timelimit=3600'
+                - '--collect.perf_schema.eventsstatements.digest_metrics'
+                - '--no-collect.global_status'
+                - '--no-collect.global_variables'
+                - '--no-collect.info_schema.innodb_metrics'
+                - '--no-collect.info_schema.innodb_tablespaces'
+                - '--log.level=debug'
+                - '--web.listen-address=:9105'
+              ports:
+              - name: digest-metrics
+                containerPort: 9105
+              resources:
+                requests:
+                  cpu: 10m
+                  memory: 32Mi
+                limits:
+                  memory: 64Mi
+            dataVolumeClaimTemplate:
+              accessModes: ["ReadWriteOnce"]
+              resources:
+                requests:
+                  storage: 20Gi
+  updateStrategy:
+    type: Immediate

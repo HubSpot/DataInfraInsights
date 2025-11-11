@@ -1,0 +1,24 @@
+# ABOUTME: ClusterIP service for vtctld to provide internal administrative access.
+# ABOUTME: Used by schema bootstrap jobs and administrative scripts for cluster management.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vtctld
+  namespace: vitess-demo
+  labels:
+    app: vtctld
+    component: vtctld
+spec:
+  type: ClusterIP
+  selector:
+    planetscale.com/component: vtctld
+    planetscale.com/cluster: vitess-chbench
+  ports:
+  - name: web
+    port: 15000
+    targetPort: 15000
+    protocol: TCP
+  - name: grpc
+    port: 15999
+    targetPort: 15999
+    protocol: TCP

@@ -1,0 +1,265 @@
+# ABOUTME: Two-stage Kubernetes Job for CH-benCHmark schema and data initialization.
+# ABOUTME: InitContainer applies schema/VSchema, main container runs go-tpc prepare exactly once.
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: schema-bootstrap
+  namespace: vitess-demo
+  labels:
+    app: schema-bootstrap
+spec:
+  ttlSecondsAfterFinished: 600  # Clean up 10 minutes after completion
+  backoffLimit: 3
+  template:
+    metadata:
+      labels:
+        app: schema-bootstrap
+    spec:
+      serviceAccountName: vtctld-client
+      restartPolicy: Never
+      initContainers:
+      - name: schema-bootstrap
+        image: vitess/lite:v23.0.0
+        command: ["/bin/bash", "-c"]
+        args:
+        - |
+          set -euo pipefail
+
+          VTCTLD_ENDPOINT="vtctld:15999"
+          KEYSPACE="chbench"
+          TABLET_ALIAS="${TABLET_ALIAS:-zone1-0000000100}"
+
+          echo "Schema Bootstrap Starting..."
+          echo "vtctld endpoint: $VTCTLD_ENDPOINT"
+          echo "Target keyspace: $KEYSPACE"
+
+          # Wait for vtctld to be ready
+          echo "Waiting for vtctld readiness..."
+          while ! vtctldclient --server "$VTCTLD_ENDPOINT" GetKeyspace "$KEYSPACE" &>/dev/null; do
+            echo "vtctld or keyspace not ready, waiting..."
+            sleep 10
+          done
+          echo "vtctld is ready and keyspace exists!"
+
+          # Apply CH-benCHmark schema
+          echo "Applying CH-benCHmark schema..."
+          cat > /tmp/chbench_schema.sql << 'EOF'
+          CREATE TABLE IF NOT EXISTS warehouse (
+            w_id int NOT NULL,
+            w_name varchar(10) DEFAULT NULL,
+            w_street_1 varchar(20) DEFAULT NULL,
+            w_street_2 varchar(20) DEFAULT NULL,
+            w_city varchar(20) DEFAULT NULL,
+            w_state char(2) DEFAULT NULL,
+            w_zip char(9) DEFAULT NULL,
+            w_tax decimal(4,4) DEFAULT NULL,
+            w_ytd decimal(12,2) DEFAULT NULL,
+            PRIMARY KEY (w_id)
+          );
+
+          CREATE TABLE IF NOT EXISTS district (
+            d_id int NOT NULL,
+            d_w_id int NOT NULL,
+            d_name varchar(10) DEFAULT NULL,
+            d_street_1 varchar(20) DEFAULT NULL,
+            d_street_2 varchar(20) DEFAULT NULL,
+            d_city varchar(20) DEFAULT NULL,
+            d_state char(2) DEFAULT NULL,
+            d_zip char(9) DEFAULT NULL,
+            d_tax decimal(4,4) DEFAULT NULL,
+            d_ytd decimal(12,2) DEFAULT NULL,
+            d_next_o_id int DEFAULT NULL,
+            PRIMARY KEY (d_w_id,d_id)
+          );
+
+          CREATE TABLE IF NOT EXISTS customer (
+            c_id int NOT NULL,
+            c_d_id int NOT NULL,
+            c_w_id int NOT NULL,
+            c_first varchar(16) DEFAULT NULL,
+            c_middle char(2) DEFAULT NULL,
+            c_last varchar(16) DEFAULT NULL,
+            c_street_1 varchar(20) DEFAULT NULL,
+            c_street_2 varchar(20) DEFAULT NULL,
+            c_city varchar(20) DEFAULT NULL,
+            c_state char(2) DEFAULT NULL,
+            c_zip char(9) DEFAULT NULL,
+            c_phone char(16) DEFAULT NULL,
+            c_since datetime DEFAULT NULL,
+            c_credit char(2) DEFAULT NULL,
+            c_credit_lim bigint DEFAULT NULL,
+            c_discount decimal(4,4) DEFAULT NULL,
+            c_balance decimal(12,2) DEFAULT NULL,
+            c_ytd_payment decimal(12,2) DEFAULT NULL,
+            c_payment_cnt smallint DEFAULT NULL,
+            c_delivery_cnt smallint DEFAULT NULL,
+            c_data text,
+            PRIMARY KEY (c_w_id,c_d_id,c_id),
+            KEY idx_customer (c_w_id,c_d_id,c_last,c_first)
+          );
+
+          CREATE TABLE IF NOT EXISTS history (
+            h_c_id int DEFAULT NULL,
+            h_c_d_id int DEFAULT NULL,
+            h_c_w_id int DEFAULT NULL,
+            h_d_id int DEFAULT NULL,
+            h_w_id int DEFAULT NULL,
+            h_date datetime DEFAULT NULL,
+            h_amount decimal(6,2) DEFAULT NULL,
+            h_data varchar(24) DEFAULT NULL,
+            KEY idx_h_w_id (h_w_id),
+            KEY idx_h_c_w_id (h_c_w_id,h_c_d_id,h_c_id)
+          );
+
+          DROP TABLE IF EXISTS new_orders;
+
+          CREATE TABLE IF NOT EXISTS new_order (
+            no_o_id int NOT NULL,
+            no_d_id int NOT NULL,
+            no_w_id int NOT NULL,
+            PRIMARY KEY (no_w_id,no_d_id,no_o_id)
+          );
+
+          CREATE TABLE IF NOT EXISTS orders (
+            o_id int NOT NULL,
+            o_d_id int NOT NULL,
+            o_w_id int NOT NULL,
+            o_c_id int DEFAULT NULL,
+            o_entry_d datetime DEFAULT NULL,
+            o_carrier_id int DEFAULT NULL,
+            o_ol_cnt int DEFAULT NULL,
+            o_all_local int DEFAULT NULL,
+            PRIMARY KEY (o_w_id,o_d_id,o_id),
+            KEY idx_order (o_w_id,o_d_id,o_c_id,o_id)
+          );
+
+          CREATE TABLE IF NOT EXISTS order_line (
+            ol_o_id int NOT NULL,
+            ol_d_id int NOT NULL,
+            ol_w_id int NOT NULL,
+            ol_number int NOT NULL,
+            ol_i_id int DEFAULT NULL,
+            ol_supply_w_id int DEFAULT NULL,
+            ol_delivery_d datetime DEFAULT NULL,
+            ol_quantity int DEFAULT NULL,
+            ol_amount decimal(6,2) DEFAULT NULL,
+            ol_dist_info char(24) DEFAULT NULL,
+            PRIMARY KEY (ol_w_id,ol_d_id,ol_o_id,ol_number)
+          );
+
+          CREATE TABLE IF NOT EXISTS item (
+            i_id int NOT NULL,
+            i_im_id int DEFAULT NULL,
+            i_name varchar(24) DEFAULT NULL,
+            i_price decimal(5,2) DEFAULT NULL,
+            i_data varchar(50) DEFAULT NULL,
+            PRIMARY KEY (i_id)
+          );
+
+          CREATE TABLE IF NOT EXISTS stock (
+            s_i_id int NOT NULL,
+            s_w_id int NOT NULL,
+            s_quantity int DEFAULT NULL,
+            s_dist_01 char(24) DEFAULT NULL,
+            s_dist_02 char(24) DEFAULT NULL,
+            s_dist_03 char(24) DEFAULT NULL,
+            s_dist_04 char(24) DEFAULT NULL,
+            s_dist_05 char(24) DEFAULT NULL,
+            s_dist_06 char(24) DEFAULT NULL,
+            s_dist_07 char(24) DEFAULT NULL,
+            s_dist_08 char(24) DEFAULT NULL,
+            s_dist_09 char(24) DEFAULT NULL,
+            s_dist_10 char(24) DEFAULT NULL,
+            s_ytd decimal(8,0) DEFAULT NULL,
+            s_order_cnt smallint DEFAULT NULL,
+            s_remote_cnt smallint DEFAULT NULL,
+            s_data varchar(50) DEFAULT NULL,
+            PRIMARY KEY (s_w_id,s_i_id)
+          );
+          EOF
+
+          vtctldclient --server "$VTCTLD_ENDPOINT" ApplySchema --sql-file /tmp/chbench_schema.sql "$KEYSPACE"
+          echo "Schema applied successfully!"
+
+          # Apply VSchema for unsharded keyspace
+          echo "Applying VSchema..."
+          cat > /tmp/chbench_vschema.json << 'EOF'
+          {
+            "sharded": false,
+            "tables": {
+              "warehouse": {},
+              "district": {},
+              "customer": {},
+            "history": {},
+            "new_order": {},
+              "orders": {},
+              "order_line": {},
+              "item": {},
+              "stock": {}
+            }
+          }
+          EOF
+
+          vtctldclient --server "$VTCTLD_ENDPOINT" ApplyVSchema --vschema-file /tmp/chbench_vschema.json "$KEYSPACE"
+          echo "VSchema applied successfully!"
+
+          echo "Schema bootstrap complete!"
+        resources:
+          requests:
+            cpu: 100m
+            memory: 128Mi
+          limits:
+            memory: 256Mi
+      containers:
+      - name: tpcc-prepare
+        image: public.ecr.aws/x8r9z8q2/go-tpc:latest
+        command: ["/bin/sh", "-c"]
+        args:
+        - |
+          set -e
+
+          GO_TPC_BIN="${GO_TPC_BIN:-/go-tpc}"
+
+          echo "TPC-C Prepare Starting..."
+          echo "vtgate endpoint: $VTGATE_HOST:$VTGATE_PORT"
+          echo "Database: $DATABASE"
+          echo "Username: $USERNAME"
+          echo "Warehouses: $WAREHOUSES"
+
+          # Wait for vtgate readiness
+          echo "Waiting for vtgate readiness..."
+          while ! mysqladmin ping -h "$VTGATE_HOST" -P "$VTGATE_PORT" -u "$USERNAME" --connect-timeout=5 --silent 2>/dev/null; do
+            echo "vtgate not ready, waiting..."
+            sleep 5
+          done
+          echo "vtgate is ready!"
+
+          # Run TPC-C prepare exactly once
+          echo "Running go-tpc tpcc prepare with $WAREHOUSES warehouses..."
+          "$GO_TPC_BIN" tpcc \
+            -H "$VTGATE_HOST" \
+            -P "$VTGATE_PORT" \
+            -D "$DATABASE" \
+            -U "$USERNAME" \
+            --warehouses "$WAREHOUSES" \
+            --threads 4 \
+            prepare
+
+          echo "Prepare complete!"
+        env:
+        - name: VTGATE_HOST
+          value: "vtgate"
+        - name: VTGATE_PORT
+          value: "3306"
+        - name: DATABASE
+          value: "chbench"
+        - name: USERNAME
+          value: "user"
+        - name: WAREHOUSES
+          value: "10"
+        resources:
+          requests:
+            cpu: 200m
+            memory: 512Mi
+          limits:
+            memory: 1Gi
