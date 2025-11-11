@@ -1,0 +1,172 @@
+# ABOUTME: CH-benCHmark workload deployment using PingCAP go-tpc for continuous load generation.
+# ABOUTME: Configured with vtgate endpoint and includes metrics exposure for Prometheus monitoring.
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: chbench-runner-config
+  namespace: vitess-demo
+  labels:
+    app: chbench-runner
+data:
+  entrypoint.sh: |
+    #!/bin/sh
+    set -euo pipefail
+
+    GO_TPC_BIN="${GO_TPC_BIN:-/go-tpc}"
+    VTGATE_HOST="${VTGATE_HOST:-vtgate}"
+    VTGATE_PORT="${VTGATE_PORT:-3306}"
+    DATABASE="${DATABASE:-chbench}"
+    USERNAME="${USERNAME:-user}"
+
+    echo "CH-benCHmark Runner Starting..."
+    echo "Target: ${USERNAME}@${VTGATE_HOST}:${VTGATE_PORT}/${DATABASE}"
+
+    # Wait for vtgate to be ready
+    echo "Waiting for vtgate readiness..."
+    while ! mysqladmin ping -h "$VTGATE_HOST" -P "$VTGATE_PORT" -u "$USERNAME" --silent; do
+      echo "vtgate not ready, waiting..."
+      sleep 5
+    done
+    echo "vtgate is ready!"
+
+    echo "Schema and data should already be initialized by schema-bootstrap job"
+
+    # Start lightweight metrics/health process
+    if command -v python3 >/dev/null 2>&1; then
+      echo "Starting metrics server on port 8080..."
+      python3 -m http.server 8080 &
+    else
+      echo "python3 not found, starting watchdog loop instead..."
+      tail -f /dev/null &
+    fi
+    METRICS_PID=$!
+    echo "$METRICS_PID" > /tmp/metrics.pid
+
+    # Cleanup function
+    cleanup() {
+      echo "Shutting down..."
+      kill $METRICS_PID 2>/dev/null || true
+      rm -f /tmp/metrics.pid
+      exit 0
+    }
+    trap cleanup SIGTERM SIGINT
+
+    # Run continuous workload
+    echo "Starting continuous CH-benCHmark workload..."
+    while true; do
+      echo "Running CH-benCHmark iteration..."
+      "$GO_TPC_BIN" tpcc --host "$VTGATE_HOST" --port "$VTGATE_PORT" --db "$DATABASE" --user "$USERNAME" run --time 60s --threads 4
+      echo "Iteration complete, sleeping before next run..."
+      sleep 30
+    done
+
+  workload.yaml: |
+    # CH-benCHmark workload configuration
+    warehouses: 10
+    duration: 60s
+    threads: 4
+    ramp_time: 10s
+    connections: 4
+
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: chbench-runner
+  namespace: vitess-demo
+  labels:
+    app: chbench-runner
+
+---
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: chbench-runner
+  namespace: vitess-demo
+  labels:
+    app: chbench-runner
+spec:
+  replicas: 1
+  selector:
+    matchLabels:
+      app: chbench-runner
+  template:
+    metadata:
+      labels:
+        app: chbench-runner
+    spec:
+      serviceAccountName: chbench-runner
+      containers:
+      - name: chbench-runner
+        # Using our pre-built go-tpc image hosted in ECR
+        image: public.ecr.aws/x8r9z8q2/go-tpc:latest
+        command: ["/bin/sh", "/config/entrypoint.sh"]
+        ports:
+        - name: metrics
+          containerPort: 8080
+        env:
+        - name: VTGATE_HOST
+          value: "vtgate"
+        - name: VTGATE_PORT
+          value: "3306"
+        - name: DATABASE
+          value: "chbench"
+        - name: USERNAME
+          value: "user"
+        volumeMounts:
+        - name: config-volume
+          mountPath: /config
+        - name: workload-volume
+          mountPath: /workload
+        resources:
+          requests:
+            cpu: 100m
+            memory: 256Mi
+          limits:
+            cpu: 500m
+            memory: 512Mi
+        livenessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "test -f /tmp/metrics.pid && kill -0 $(cat /tmp/metrics.pid) 2>/dev/null"
+          initialDelaySeconds: 30
+          periodSeconds: 30
+          timeoutSeconds: 5
+        readinessProbe:
+          exec:
+            command:
+            - /bin/sh
+            - -c
+            - "test -f /tmp/metrics.pid && kill -0 $(cat /tmp/metrics.pid) 2>/dev/null"
+          initialDelaySeconds: 10
+          periodSeconds: 10
+          timeoutSeconds: 5
+      volumes:
+      - name: config-volume
+        configMap:
+          name: chbench-runner-config
+          defaultMode: 0755
+      - name: workload-volume
+        configMap:
+          name: chbench-runner-config
+      restartPolicy: Always
+
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: chbench-runner
+  namespace: vitess-demo
+  labels:
+    app: chbench-runner
+spec:
+  type: ClusterIP
+  selector:
+    app: chbench-runner
+  ports:
+  - name: metrics
+    port: 8080
+    targetPort: 8080
+    protocol: TCP

@@ -7,6 +7,7 @@ Audience: engineers new to this repo, Kubernetes, and Vitess. Follow every step,
 
 ## 1. Orientation & Guardrails
 - Read `AGENTS.md`, `README.md`, `JOURNAL.md`, and `docs/plans/DESIGN-chbench.md` before touching anything.
+- Study `linked_repos/vitess/examples/operator/101_initial_cluster.yaml`; our Vitess resources must remain compatible with this baseline manifest (field names, required Secrets, image layout). Document any deviations in `JOURNAL.md` and explain why they’re necessary.
 - Work on a feature branch off `setup-databases`; name it `wip/vitess-chbench-demo` unless Brett specifies otherwise.
 - Record each decision or open question in `JOURNAL.md` under the current date. Never delete existing notes.
 - Every code/config/doc file MUST start with two `ABOUTME:` lines explaining its purpose (for YAML/MD files, add HTML comments if needed).
@@ -16,8 +17,7 @@ Audience: engineers new to this repo, Kubernetes, and Vitess. Follow every step,
 ## 2. Repository Structure Setup
 1. Create `demos/vitess-chbench/` with subdirectories:
    - `manifests/base/` (namespace, RBAC, storage annotations)
-   - `manifests/secrets/` (template Secrets with placeholder values)
-   - `manifests/vitess/` (operator CR usage, services, custom tablet spec)
+   - `manifests/vitess/` (backup storage CR plus operator resources)
    - `manifests/monitoring/` (Prometheus, Grafana)
    - `manifests/loadtest/` (CH-benCHmark Deployment + ConfigMaps)
    - `scripts/` (deployment helpers, schema bootstrap, image build helpers)
@@ -25,19 +25,23 @@ Audience: engineers new to this repo, Kubernetes, and Vitess. Follow every step,
    - `docs/dashboards/` (Grafana JSON exports)
 2. Add `demos/vitess-chbench/README.md` describing the demo, prerequisites, and how to run tests. Include a “Sandbox Test Checklist” with commands Brett can copy.
 
-## 3. Secrets Templates (TDD focus)
+## 3. Vitess Bundle (backup storage + secret + cluster)
 Tasks:
-- Files: `manifests/secrets/vt-mysql-auth.yaml`, `manifests/secrets/vt-app-auth.yaml`, `manifests/secrets/chbench-db-creds.yaml`, `manifests/secrets/monitoring-auth.yaml`.
-- Start by writing fail-first kubectl dry-run instructions in `demos/vitess-chbench/docs/testing.md` (e.g., `kubectl apply --dry-run=client -f manifests/secrets/vt-mysql-auth.yaml` should fail until placeholders are replaced).
-- Implement template Secrets using base64 placeholder strings (e.g., `changeme-root-password`). Document replacement procedure in README.
-- Tests: Run the dry-run commands; document expected failure (due to namespace absence) and final success after namespace manifest exists.
+- Embed `example-cluster-config` (users.json, init_db.sql, rbac.yaml) directly into `manifests/vitess/vitesscluster.yaml`, mirroring `101_initial_cluster.yaml`.
+- Embed the S3 backup configuration directly in `spec.backup.locations[]` (bucket `vitess-demo-backups`, region `us-east-1`, keyPrefix `vitess/chbench`). Document how to override.
+- Tests: `kubectl apply --dry-run=client -f manifests/vitess/vitesscluster.yaml`.
 
-## 4. Custom Tablet Image Prep
+## 4. Custom mysqld_exporter Configuration (Two-Exporter Strategy)
 Tasks:
-- Inspect `linked_repos/vitess-hubspot/docker/tablet/root/usr/bin/ps-collect-digest-query.sh`; copy required logic/comments into `demos/vitess-chbench/scripts/ps-collect-digest-query.sh` (include ABOUTME comment at top).
-- Create `demos/vitess-chbench/scripts/build-tablet-image.sh` that builds/pushes an image inheriting from the upstream operator tablet image. Script should accept `IMAGE_TAG` and `REGISTRY` env vars.
-- Provide Dockerfile snippet under `demos/vitess-chbench/scripts/Dockerfile.tablet` showing how to add the script and configure supervisor/entrypoint.
-- Tests: Add instructions for running `docker build` locally and using `docker run --rm IMAGE ps-collect-digest-query.sh -h` to ensure script is executable. Since Brett validates in a sandbox, describe how to set a fake registry and run `docker build --target test` if available.
+- Use pre-built custom mysqld_exporter image hosted at `public.ecr.aws/x8r9z8q2/mysqld-exporter:v0.14.0-bwarminski-fixed` (document arm64 tag alternative).
+- Configure VitessCluster’s primary mysqld_exporter (the operator-managed one) with conservative collectors only: `global_status`, `global_variables`, `perf_schema.eventsstatements` (no digest metrics) so it stays fast. Keep debug logging optional via `extraFlags`.
+- Inject a *second* mysqld_exporter container into each tablet pod via `sidecarContainers`. This sidecar runs the same image but only the ps-digest collectors (`collect.perf_schema.eventsstatements`, `collect.perf_schema.eventsstatements.digest_metrics`, tuned `limit`/`timelimit`, disable everything else). Expose it on containerPort `9105`.
+- Ensure the operator allows arbitrary sidecars (VitessCluster spec supports `sidecarContainers`). Each sidecar must include `ABOUTME` comment notes in the manifest and resource requests/limits similar to the main exporter.
+- Update Prometheus manifest:
+  - Keep existing job scraping port `9104` for baseline metrics.
+  - Add new job `mysqld_exporter_digest` scraping port `9105`.
+  - Document new job in `README.md` and `docs/testing.md`, including curl commands for both ports.
+- Tests: verify image accessibility (`docker pull`), check exporter flags (`mysqld_exporter --help`), `kubectl apply --dry-run=client -f manifests/vitess/vitesscluster.yaml`, and `kubectl port-forward` to both 9104/9105 to ensure metrics appear independently. Document Prometheus query commands for each job.
 
 ## 5. Base Namespace & RBAC
 Tasks:
@@ -45,18 +49,18 @@ Tasks:
 - Add `manifests/base/rbac.yaml` for any ServiceAccounts/ClusterRoles (Prometheus scraping, vtctld access).
 - Tests: `kubectl apply --dry-run=client -f manifests/base/namespace.yaml` etc. Provide commands in README.
 
-## 6. Vitess Operator Usage
+## 6. Vitess Operator Usage (compatibility with 101_initial_cluster.yaml)
 Tasks:
-- File: `manifests/vitess/vitesscluster.yaml` referencing the custom tablet image, single keyspace, one replica.
+- Use `linked_repos/vitess/examples/operator/101_initial_cluster.yaml` as the authoritative reference. Start by copying it into `demos/vitess-chbench/manifests/vitess/vitesscluster.yaml` (adding ABOUTME comments) and modifying only what’s required for the demo (custom images, resource counts, keyspace naming). Keep field structure (e.g., `spec.images`, `cells`, `keyspaces[].partitionings[].shardTemplate`) intact unless Brett signs off on changes.
 - Include Services: vtgate LoadBalancer (`manifests/vitess/vtgate-service.yaml`) and vtctld access.
 - PVC templates referencing default StorageClass; set sizes (e.g., 20Gi) and storage requests.
-- Embed env vars for ps-collector (collection schema `_ps_collect`, intervals, credentials from Secrets).
+- Embed env vars for mysqld_exporter (MySQL connection credentials from Secrets, collector flags).
 - Provide kOps-friendly annotations for LoadBalancer (e.g., `service.beta.kubernetes.io/aws-load-balancer-type: "classic"`).
 - Tests: Document `kubectl apply --dry-run=client` commands and `kubectl describe vitesscluster` once CR installed. Add `scripts/check-vitess.sh` to poll vtctld gRPC readiness using `vtctldclient --server <vtctld>:15999 ListAllTablets`.
 
 ## 7. Prometheus & Grafana
 Tasks:
-- Prometheus manifest: Deployment + PVC + ConfigMap with scrape configs for vtgate, tablets, ps-collector, load test. Service type LoadBalancer.
+- Prometheus manifest: Deployment + PVC + ConfigMap with scrape configs for vtgate, tablets, mysqld_exporter, load test. Service type LoadBalancer.
 - Grafana manifest: Deployment + PVC + ConfigMap for datasources, `docs/dashboards/*.json` auto-import. LoadBalancer Service.
 - Add `docs/monitoring.md` describing dashboard IDs, queries, and ps-digest metrics fields.
 - Tests: Provide `kubectl port-forward svc/prometheus -n vitess-demo 9090` instructions and `curl http://localhost:9090/-/healthy`. Same for Grafana (`kubectl get svc grafana -o wide`).
@@ -83,7 +87,7 @@ Tasks:
 
 ## 11. Deployment Helper Script
 Tasks:
-- `scripts/deploy.sh` orchestrates: namespace -> secrets -> base -> vitess -> monitoring -> schema job -> load generator. Add `set -euo pipefail` and logging.
+- `scripts/deploy.sh` orchestrates: namespace -> vitess bundle (includes secret) -> monitoring -> schema job -> load generator. Add `set -euo pipefail` and logging.
 - Script should offer `--dry-run` option that only prints kubectl commands.
 - Include test instructions: run `./scripts/deploy.sh --dry-run` (should succeed) before actual apply.
 

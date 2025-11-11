@@ -1,0 +1,33 @@
+# ABOUTME: LoadBalancer service for vtgate to provide external access for CH-benCHmark workload.
+# ABOUTME: Uses AWS LoadBalancer annotations suitable for kOps-managed clusters.
+apiVersion: v1
+kind: Service
+metadata:
+  name: vtgate
+  namespace: vitess-demo
+  labels:
+    app: vtgate
+    component: vtgate
+  annotations:
+    # AWS LoadBalancer configuration for kOps clusters
+    service.beta.kubernetes.io/aws-load-balancer-type: "classic"
+    service.beta.kubernetes.io/aws-load-balancer-connection-idle-timeout: "300"
+    service.beta.kubernetes.io/aws-load-balancer-cross-zone-load-balancing-enabled: "true"
+spec:
+  type: LoadBalancer
+  selector:
+    planetscale.com/component: vtgate
+    planetscale.com/cluster: vitess-chbench
+  ports:
+  - name: web
+    port: 15001
+    targetPort: 15001
+    protocol: TCP
+  - name: grpc
+    port: 15991
+    targetPort: 15991
+    protocol: TCP
+  - name: mysql
+    port: 3306
+    targetPort: 3306
+    protocol: TCP
